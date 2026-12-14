@@ -6,31 +6,75 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
         run: |
-          brew install ldid xz make
-          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          set -euo pipefail
+          git clone --depth 1 --recursive https://github.com/theos/theos.git "$HOME/theos"
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$HOME/sdks"
+          git -C "$HOME/sdks" sparse-checkout set iPhoneOS16.5.sdk
+          mkdir -p "$HOME/theos/sdks"
+          mv "$HOME/sdks/iPhoneOS16.5.sdk" "$HOME/theos/sdks/"
+          rm -rf "$HOME/sdks"
+          curl -sL -o /tmp/llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.0/LLVM-20.1.0-Linux-X64.tar.xz
+          mkdir -p "$HOME/llvm20"
+          tar xJf /tmp/llvm.tar.xz -C "$HOME/llvm20" --strip-components=1
+          rm -f /tmp/llvm.tar.xz
+          mkdir -p /tmp/keepbin
+          for t in clang clang++ clang-20 lld ld64.lld llvm-lipo llvm-ar llvm-strip llvm-objcopy llvm-objdump llvm-nm llvm-ranlib; do cp -a "$HOME/llvm20/bin/$t" /tmp/keepbin/ 2>/dev/null || true; done
+          rm -rf "$HOME/llvm20/bin"
+          mv /tmp/keepbin "$HOME/llvm20/bin"
+          curl -sL -o /tmp/rc.tar.gz "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz"
+          tar xzf /tmp/rc.tar.gz -C "$HOME"
+          ln -sf "$HOME/apple-codesign-0.29.0-x86_64-unknown-linux-musl/rcodesign" "$HOME/rcodesign"
+
+      - name: Setup toolchain
+        run: |
+          set -euo pipefail
+          BIN="$HOME/theos/toolchain/linux/iphone/bin"
+          mkdir -p "$BIN"
+          LLVM="$HOME/llvm20/bin"
+          for t in clang clang++ ld64.lld lld llvm-lipo llvm-ar llvm-strip llvm-objdump llvm-nm llvm-ranlib; do
+            ln -sf "$LLVM/$t" "$BIN/$t"
+          done
+          ln -sf "$LLVM/llvm-lipo" "$BIN/lipo"
+          ln -sf "$LLVM/llvm-strip" "$BIN/strip"
+          printf '#!/bin/sh\nexec "$(dirname "$0")/ld64.lld" "$@"\n' > "$BIN/ld"
+          printf '#!/bin/sh\nexit 0\n' > "$BIN/codesign_allocate"
+          cat > "$BIN/ldid" << 'EOF'
+          #!/bin/sh
+          f=""
+          for a in "$@"; do case "$a" in -*) ;; *) f="$a" ;; esac; done
+          if [ -n "$f" ] && [ -f "$f" ]; then "$HOME/rcodesign" sign "$f" > /dev/null 2>&1 || true; fi
+          exit 0
+          EOF
+          chmod +x "$BIN/ld" "$BIN/codesign_allocate" "$BIN/ldid"
+
+      - name: Patch sources
+        run: |
+          set -euo pipefail
+          sed -i '/#include <mach\/mach_vm.h>/d' src/Offsets.cpp src/UE4.cpp
+          sed -i 's/mach_vm_address_t addr/vm_address_t addr/g; s/mach_vm_size_t size/vm_size_t size/g; s/mach_vm_region_recurse(/vm_region_recurse_64(/g' src/Offsets.cpp
+          sed -i 's/^[[:space:]]*float[[:space:]]*DistanceM(/    inline float DistanceM(/' src/UE4.h
+          sed -i 's/^ARCHS = .*/ARCHS = arm64/; s/^DanteIOS_LIBRARIES = .*/DanteIOS_LIBRARIES = z/' Makefile
 
       - name: Build tweak
         run: |
+          set -euo pipefail
           export THEOS="$HOME/theos"
-          export PATH="$THEOS/bin:$PATH"
-          make package FINALPACKAGE=1
+          export PATH="$THEOS/toolchain/linux/iphone/bin:$THEOS/bin:$PATH"
+          make FINALPACKAGE=1 -j4 \
+            ADDITIONAL_CFLAGS="-nostdinc++ -isystem $THEOS/sdks/iPhoneOS16.5.sdk/usr/include/c++/v1" \
+            ADDITIONAL_LDFLAGS="-mlinker-version=951.0 -Wl,-no_fixup_chains"
+          ls -la .theos/obj/DanteIOS.dylib
 
-      - name: Show output files
-        run: |
-          find .theos -name "*.dylib" -exec ls -la {} \;
-          ls -la packages/ || true
-
-      - name: Upload dylib + deb
+      - name: Upload dylib
         uses: actions/upload-artifact@v4
         with:
           name: DanteIOS-build
           if-no-files-found: error
-          path: |
-            **/DanteIOS.dylib
-            packages/*.deb
+          path: .theos/obj/DanteIOS.dylib
+
